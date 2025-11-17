@@ -1,4 +1,5 @@
 import sqlite3
+import os
 from datetime import date, datetime
 
 from telegram import Update
@@ -7,13 +8,11 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
 )
-
 # =========================
 # CONFIG
 # =========================
 
-# ⚠️ REPLACE this with your NEW BotFather token (do NOT post it here)
-TOKEN = "8258832430:AAFkfMQIMnKJBQ55DHSRyg8BJtwLE6LzfuU"
+TOKEN = os.getenv("TOKEN")
 
 DB_PATH = "nutbot.db"
 
@@ -238,3 +237,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
