@@ -8,10 +8,12 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
 )
+
 # =========================
 # CONFIG
 # =========================
 
+# Read token from environment variable (Render)
 TOKEN = os.getenv("TOKEN")
 
 DB_PATH = "nutbot.db"
@@ -26,15 +28,35 @@ def get_db_connection():
     return conn
 
 def init_db():
+    """
+    Ensure table exists and has a `count` column.
+    Old rows become count = 1 so history is preserved.
+    """
     conn = get_db_connection()
     cur = conn.cursor()
-    cur.execute("""
+
+    # Create table if it doesn't exist yet
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS nuts (
             user_id INTEGER NOT NULL,
             date TEXT NOT NULL,
+            count INTEGER,
             PRIMARY KEY (user_id, date)
         )
-    """)
+        """
+    )
+
+    # Try to add `count` column if it's missing (SQLite will error if it exists)
+    try:
+        cur.execute("ALTER TABLE nuts ADD COLUMN count INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        # Column already exists; ignore
+        pass
+
+    # Make sure old rows (with NULL count) get count = 1
+    cur.execute("UPDATE nuts SET count = 1 WHERE count IS NULL")
+
     conn.commit()
     conn.close()
 
@@ -47,34 +69,53 @@ init_db()
 def today_str() -> str:
     return date.today().isoformat()
 
-def log_nut(user_id: int) -> bool:
+def log_nut(user_id: int) -> int:
     """
-    Log today's nut. Returns True if new, False if already logged today.
+    Log a nut for this user today.
+    Returns today's total count after logging (1, 2, 3, ...).
     """
     conn = get_db_connection()
     cur = conn.cursor()
     today = today_str()
-    try:
+
+    # Check if there's already a row for today
+    cur.execute(
+        "SELECT count FROM nuts WHERE user_id = ? AND date = ?",
+        (user_id, today),
+    )
+    row = cur.fetchone()
+
+    if row is None:
+        # First nut today
+        today_count = 1
         cur.execute(
-            "INSERT INTO nuts (user_id, date) VALUES (?, ?)",
-            (user_id, today)
+            "INSERT INTO nuts (user_id, date, count) VALUES (?, ?, ?)",
+            (user_id, today, today_count),
         )
-        conn.commit()
-        inserted = True
-    except sqlite3.IntegrityError:
-        inserted = False
-    finally:
-        conn.close()
-    return inserted
+    else:
+        current = row["count"] if row["count"] is not None else 1
+        today_count = current + 1
+        cur.execute(
+            "UPDATE nuts SET count = ? WHERE user_id = ? AND date = ?",
+            (today_count, user_id, today),
+        )
+
+    conn.commit()
+    conn.close()
+    return today_count
 
 def delete_today_nut(user_id: int) -> bool:
     """
-    Delete today's nut record. Returns True if deleted, False if none existed.
+    Delete ALL of today's nuts for this user (resets today's count).
+    Returns True if something was deleted.
     """
     conn = get_db_connection()
     cur = conn.cursor()
     today = today_str()
-    cur.execute("DELETE FROM nuts WHERE user_id = ? AND date = ?", (user_id, today))
+    cur.execute(
+        "DELETE FROM nuts WHERE user_id = ? AND date = ?",
+        (user_id, today),
+    )
     conn.commit()
     deleted = cur.rowcount > 0
     conn.close()
@@ -82,17 +123,24 @@ def delete_today_nut(user_id: int) -> bool:
 
 def get_basic_stats(user_id: int):
     """
-    Returns (total_nuts, last_nut_date, streak_days)
+    Returns (total_nuts, last_nut_date_str, streak_days)
+    total_nuts = sum of counts over all days.
     """
     conn = get_db_connection()
     cur = conn.cursor()
 
-    cur.execute("SELECT COUNT(*) AS c FROM nuts WHERE user_id = ?", (user_id,))
-    total_nuts = cur.fetchone()["c"]
+    # Total nuts = sum of daily counts
+    cur.execute(
+        "SELECT SUM(COALESCE(count, 1)) AS total FROM nuts WHERE user_id = ?",
+        (user_id,),
+    )
+    row_total = cur.fetchone()
+    total_nuts = row_total["total"] if row_total["total"] is not None else 0
 
+    # Last nut date (latest date)
     cur.execute(
         "SELECT date FROM nuts WHERE user_id = ? ORDER BY date DESC LIMIT 1",
-        (user_id,)
+        (user_id,),
     )
     row = cur.fetchone()
     conn.close()
@@ -107,6 +155,9 @@ def get_basic_stats(user_id: int):
     return total_nuts, last_date_str, streak_days
 
 def get_month_stats(user_id: int):
+    """
+    Returns total nuts (sum of counts) for the current month.
+    """
     conn = get_db_connection()
     cur = conn.cursor()
 
@@ -116,31 +167,37 @@ def get_month_stats(user_id: int):
 
     cur.execute(
         """
-        SELECT COUNT(*) AS c
+        SELECT SUM(COALESCE(count, 1)) AS c
         FROM nuts
         WHERE user_id = ?
           AND strftime('%Y', date) = ?
           AND strftime('%m', date) = ?
         """,
-        (user_id, year_str, month_str)
+        (user_id, year_str, month_str),
     )
-    count = cur.fetchone()["c"]
+    row = cur.fetchone()
+    count = row["c"] if row["c"] is not None else 0
     conn.close()
     return count
 
 def get_month_history(user_id: int, limit: int = 12):
+    """
+    Returns list of (ym_str, nuts) for last `limit` months.
+    Nuts = sum of counts in that month.
+    """
     conn = get_db_connection()
     cur = conn.cursor()
     cur.execute(
         """
-        SELECT strftime('%Y-%m', date) AS ym, COUNT(*) AS c
+        SELECT strftime('%Y-%m', date) AS ym,
+               SUM(COALESCE(count, 1)) AS c
         FROM nuts
         WHERE user_id = ?
         GROUP BY ym
         ORDER BY ym DESC
         LIMIT ?
         """,
-        (user_id, limit)
+        (user_id, limit),
     )
     rows = cur.fetchall()
     conn.close()
@@ -154,22 +211,22 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "👋 Hi! I'm Countie!\n\n"
         "Commands:\n"
-        "/count - record today's nut\n"
-        "/uncount - delete today's nut\n"
+        "/count - record a nut (can be used multiple times per day)\n"
+        "/uncount - delete ALL of today's nuts\n"
         "/steak - days since last nut\n"
-        "/month - nuts this month\n"
-        "/info - full statistics\n"
+        "/month - total nuts this month\n"
+        "/info - full stats\n"
     )
     await update.message.reply_text(text)
 
 async def count_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    new_log = log_nut(user_id)
+    today_count = log_nut(user_id)
 
-    if new_log:
-        msg = "📝 Nut recorded for today."
+    if today_count == 1:
+        msg = "📝 Nut recorded for today. (Today's total: 1)"
     else:
-        msg = "⚠️ You've already logged today."
+        msg = f"📝 Nut recorded. You've nutted **{today_count} times** today."
 
     await update.message.reply_text(msg)
 
@@ -178,9 +235,9 @@ async def uncount_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     deleted = delete_today_nut(user_id)
 
     if deleted:
-        msg = "❌ Today's nut has been deleted."
+        msg = "❌ All nuts recorded for today have been deleted."
     else:
-        msg = "ℹ️ No nut was recorded today, nothing to delete."
+        msg = "ℹ️ There were no nuts recorded today, nothing to delete."
 
     await update.message.reply_text(msg)
 
@@ -210,9 +267,9 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = "📊 *Your Nut Stats*\n\n"
     msg += f"Total nuts: {total}\n"
     msg += f"Last nut: {last}\n"
-    msg += f"No-nut streak: {streak} days\n"
-    msg += f"Month nuts: {month}\n\n"
-    msg += "📅 History:\n"
+    msg += f"No-nut steak: {streak} days\n"
+    msg += f"Nuts this month: {month}\n\n"
+    msg += "📅 History (per month):\n"
     for ym, c in hist:
         msg += f"- {ym}: {c}\n"
 
@@ -223,6 +280,10 @@ async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # =========================
 
 def main():
+    if not TOKEN:
+        print("ERROR: TOKEN environment variable is not set.")
+        return
+
     app = ApplicationBuilder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
@@ -237,4 +298,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
